@@ -110,6 +110,9 @@ button.msg-header, button.cc-divider, button.exec-label { width: 100%; }
 .topbar-right > * { flex-shrink: 0; }
 #team-select { min-width: 0; }
 .stat-badge { background: transparent; padding: 2px 7px; border-radius: var(--r-sm); font-weight: 600; font-size: 11px; font-family: var(--font-mono); color: var(--text); border: 1px solid var(--border-strong); }
+.tb-stat-events { cursor: pointer; border-radius: var(--r-sm); padding: 2px 4px; margin: -2px -4px; transition: background 0.15s; }
+.tb-stat-events:hover { background: rgba(255,255,255,0.06); }
+.tb-stat-events:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .ws-status { display: flex; align-items: center; gap: 7px; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; padding: 4px 10px; border-radius: var(--r-sm); background: transparent; border: 1px solid var(--border-strong); color: var(--text-muted); }
 .ws-status.connected { border-color: rgba(62,207,142,0.45); color: var(--idle); }
 .ws-status.disconnected { border-color: rgba(242,85,90,0.45); color: var(--danger); }
@@ -628,7 +631,7 @@ button.msg-header, button.cc-divider, button.exec-label { width: 100%; }
         <span class="tb-stat"><span class="tb-stat-label">Agents</span> <span class="stat-badge" id="stat-agents">0</span></span>
         <span class="tb-stat"><span class="tb-stat-label">Busy</span> <span class="stat-badge" id="stat-busy">0</span></span>
         <span class="tb-stat"><span class="tb-stat-label">Queued</span> <span class="stat-badge" id="stat-queued">0</span></span>
-        <span class="tb-stat tb-stat-events"><span class="tb-stat-label">Events</span> <span class="stat-badge" id="stat-events">0</span></span>
+        <span class="tb-stat tb-stat-events" role="button" tabindex="0" title="View session events" aria-label="View session events" onclick="showEventsModal()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();showEventsModal();}"><span class="tb-stat-label">Events</span> <span class="stat-badge" id="stat-events">0</span></span>
         <span class="tb-stat tb-stat-cost" id="stat-cost-wrap" style="display:none;cursor:help" title=""><span class="tb-stat-label">Cost 24h</span> <span class="stat-badge" id="stat-cost">—</span></span>
     </div>
     <button id="architect-btn" onclick="toggleMaster()" title="Chat with the Architect — it designs and builds agent teams for you"><span data-icon="compass" data-icon-size="14"></span> <span class="tb-label">Architect</span></button>
@@ -779,6 +782,18 @@ button.msg-header, button.cc-divider, button.exec-label { width: 100%; }
         <div class="modal-footer">
             <button class="btn btn-secondary" onclick="hideModal('modal-add-team')">Cancel</button>
             <button class="btn" onclick="doAddTeam()">Create</button>
+        </div>
+    </div>
+</div>
+
+<!-- Session Events Modal -->
+<div class="modal-bg" id="modal-events">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mh-events" style="width:560px;">
+        <div class="modal-header" id="mh-events">Session Events</div>
+        <div class="modal-body event-log-body" id="modal-events-body" style="font-family:var(--font-mono);font-size:11px;"></div>
+        <div class="modal-footer">
+            <button class="btn btn-secondary" onclick="openBottomEventLog()">Open bottom log</button>
+            <button class="btn" onclick="hideModal('modal-events')">Close</button>
         </div>
     </div>
 </div>
@@ -1078,7 +1093,7 @@ async function checkAuth() {
 }
 
 let ws = null, reconnectTimer = null, reconnectDelay = 1000;
-let agentData = {}, selectedAgent = null, eventCount = 0, msgCount = 0;
+let agentData = {}, selectedAgent = null, eventCount = 0, eventLogEntries = [], msgCount = 0;
 let currentTeam = null;
 let teamsCache = [];
 let modelsCache = [];
@@ -2558,16 +2573,68 @@ async function loadMessages(agentName) {
 }
 
 /* ===== EVENT LOG ===== */
+function eventTagColor(type) {
+    if (type === 'state_change') return 'accent';
+    if (type === 'task_enqueued') return 'idle';
+    if (type === 'message_sent') return 'busy';
+    if (type === 'error') return 'danger';
+    if (type === 'human_waiting') return 'human';
+    if (type === 'link_violation') return 'danger';
+    return 'text-muted';
+}
+
+function renderEventLineHtml(entry) {
+    const time = entry.time || new Date(entry.ts).toLocaleTimeString([], {hour12:false, hour:'2-digit', minute:'2-digit', second:'2-digit'});
+    return `<span class="ev-time">${time}</span><span class="ev-tag" style="color:var(--${eventTagColor(entry.type)})">${esc(entry.type)}</span><span class="ev-desc">${esc(entry.message)}</span>`;
+}
+
+function renderEventLineElement(entry) {
+    const line = document.createElement('div');
+    line.className = `event-line ${entry.type}`;
+    line.innerHTML = renderEventLineHtml(entry);
+    return line;
+}
+
 function logEvent(type, message) {
     eventCount++;
+    const ts = Date.now();
+    const entry = {
+        time: new Date(ts).toLocaleTimeString([], {hour12:false, hour:'2-digit', minute:'2-digit', second:'2-digit'}),
+        type, message, ts,
+    };
+    eventLogEntries.unshift(entry);
+    if (eventLogEntries.length > 150) eventLogEntries.length = 150;
     const container = document.getElementById('event-log-body');
-    const time = new Date().toLocaleTimeString([], {hour12:false, hour:'2-digit', minute:'2-digit', second:'2-digit'});
-    const line = document.createElement('div');
-    line.className = `event-line ${type}`;
-    line.innerHTML = `<span class="ev-time">${time}</span><span class="ev-tag" style="color:var(--${type==='state_change'?'accent':type==='task_enqueued'?'idle':type==='message_sent'?'busy':type==='error'?'danger':type==='human_waiting'?'human':type==='link_violation'?'danger':'text-muted'})">${type}</span><span class="ev-desc">${esc(message)}</span>`;
-    container.insertBefore(line, container.firstChild);
+    container.insertBefore(renderEventLineElement(entry), container.firstChild);
     while (container.children.length > 150) container.removeChild(container.lastChild);
     updateStats();
+}
+
+function clearSessionEvents() {
+    eventCount = 0;
+    eventLogEntries = [];
+    const container = document.getElementById('event-log-body');
+    if (container) container.innerHTML = '';
+    updateStats();
+}
+
+function showEventsModal() {
+    const body = document.getElementById('modal-events-body');
+    const header = document.getElementById('mh-events');
+    if (header) header.textContent = `Session Events (${eventCount})`;
+    if (!body) return;
+    if (!eventLogEntries.length) {
+        body.innerHTML = '<div class="empty-state" style="padding:24px 0"><div>No events yet this session.</div></div>';
+    } else {
+        body.innerHTML = eventLogEntries.map(e => `<div class="event-line ${e.type}">${renderEventLineHtml(e)}</div>`).join('');
+    }
+    showModal('modal-events');
+}
+
+function openBottomEventLog() {
+    hideModal('modal-events');
+    const p = document.getElementById('event-log');
+    if (p && p.classList.contains('collapsed')) toggleLog();
 }
 
 function toggleLog() {
@@ -2840,6 +2907,7 @@ function changeTeam(teamId) {
     try { localStorage.setItem('swarm_last_team', teamId || ''); } catch (e) {}
     selectedAgent = null;
     agentData = {};
+    clearSessionEvents();
     teamBudget = {};               // clear the previous team's banner immediately
     renderBudgetBanner();
     refreshData();
