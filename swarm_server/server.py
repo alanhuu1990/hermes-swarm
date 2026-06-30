@@ -872,6 +872,7 @@ async def get_team_costs(team_id: str, hours: float = 24):
             continue
         model = (data.get("model") or cfg_models.get(agent) or "").strip()
         provider = (data.get("provider") or "").strip() or None
+        base_url = (data.get("base_url") or "").strip() or None
         if "turn_input_tokens" in data:
             t_in = int(data.get("turn_input_tokens") or 0)
             t_out = int(data.get("turn_output_tokens") or 0)
@@ -904,7 +905,9 @@ async def get_team_costs(team_id: str, hours: float = 24):
         a["cache_read_tokens"] += t_cache
         if model:
             a["model"] = model
-        cost = estimate_cost_usd(model, t_in, t_out, t_cache, provider=provider)
+        cost = estimate_cost_usd(
+            model, t_in, t_out, t_cache, provider=provider, base_url=base_url,
+            reported_cost_usd=data.get("estimated_cost_usd"))
         if cost is None:
             a["unpriced"] = True
         else:

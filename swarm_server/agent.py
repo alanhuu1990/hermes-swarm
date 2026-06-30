@@ -2332,7 +2332,8 @@ class AgentDaemon:
                 budget_tracker.record_turn(
                     self.cfg.get("team_id", "default"), self._current_model,
                     turn_in, turn_out, turn_cache,
-                    provider=self._current_provider, base_url=self._current_base_url)
+                    provider=self._current_provider, base_url=self._current_base_url,
+                    reported_cost_usd=response.get("estimated_cost_usd"))
             except Exception as e:
                 log.debug("[%s] token usage logging failed: %s", self.name, e)
 

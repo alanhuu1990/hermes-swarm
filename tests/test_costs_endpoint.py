@@ -43,13 +43,16 @@ def client(tmp_path, monkeypatch):
     return TestClient(server_mod.app), db
 
 
-def turn_event(db, agent, t_in, t_out, t_cache=0, model="deepseek-v4-flash"):
+def turn_event(db, agent, t_in, t_out, t_cache=0, model="deepseek-v4-flash",
+               provider=None, estimated_cost_usd=0.0):
     db.log_event(agent, "token_usage", data={
         "model": model, "delta_tokens": t_in + t_out,
         "total_tokens": 0, "input_tokens": 0, "output_tokens": 0,
         "cache_read_tokens": 0,
         "turn_input_tokens": t_in, "turn_output_tokens": t_out,
         "turn_cache_read_tokens": t_cache,
+        "provider": provider,
+        "estimated_cost_usd": estimated_cost_usd,
     })
 
 
@@ -127,6 +130,26 @@ def test_sweep_counters_from_supervisor_events(client):
 
     body = tc.get("/teams/t1/costs?hours=1").json()
     assert body["sweeps"] == {"queued": 1, "skipped": 2}
+
+
+def test_prefixed_model_id_priced(client):
+    tc, db = client
+    turn_event(db, "worker1", 100_000, 1_500,
+               model="deepseek/deepseek-v4-flash", provider="custom")
+    body = tc.get("/teams/t1/costs?hours=1").json()
+    w = body["agents"]["worker1"]
+    assert w["unpriced"] is False
+    assert w["est_cost_usd"] == round((100_000 * 0.19 + 1_500 * 0.51) / 1e6, 4)
+
+
+def test_reported_cost_used_when_model_unpriced(client):
+    tc, db = client
+    turn_event(db, "worker2", 10_000, 100, model="mystery-model",
+               provider="custom", estimated_cost_usd=0.0315)
+    body = tc.get("/teams/t1/costs?hours=1").json()
+    w = body["agents"]["worker2"]
+    assert w["unpriced"] is False
+    assert w["est_cost_usd"] == 0.0315
 
 
 def test_window_excludes_old_events(client, monkeypatch):

@@ -84,6 +84,18 @@ def test_custom_endpoint_model_priced_from_table():
     assert estimate_cost_usd("kimi", 1_000_000, 1_000_000, 0) == 0.7
 
 
+def test_prefixed_gateway_model_priced_from_table():
+    # OpenRouter/Nous-style ids: ``provider/model`` → bare model for the table.
+    assert estimate_cost_usd("deepseek/deepseek-v4-flash", 1_000_000, 0, 0,
+                             provider="custom") == 0.19
+
+
+def test_reported_cost_fallback_when_unpriced():
+    assert estimate_cost_usd("mystery-alias", 10_000, 100, 0,
+                             provider="custom",
+                             reported_cost_usd=0.042) == 0.042
+
+
 def test_native_model_priced_by_hermes_when_provider_given():
     cost = estimate_cost_usd("claude-opus-4-8", 1_000_000, 1_000_000, 0,
                              provider="anthropic")
