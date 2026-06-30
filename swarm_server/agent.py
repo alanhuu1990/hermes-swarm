@@ -2279,6 +2279,15 @@ class AgentDaemon:
                                 self.name, len(task_ids))
                 else:
                     self._requeue_or_deadletter(tasks)
+                # Failed turns never reached the success-path broadcast; without
+                # this the dashboard keeps pulsing "thinking" after busy→idle.
+                _broadcast("conversation_complete", {
+                    "agent_name": self.name,
+                    "task_count": len(tasks),
+                    "response_preview": "",
+                    "failed": True,
+                    "timestamp": time.time(),
+                })
                 return
 
             # Record REAL token usage. Hermes returns session-cumulative counts,
