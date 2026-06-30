@@ -134,6 +134,141 @@ def import_hermes_secrets() -> List[str]:
     return imported
 
 
+_NOUS_INFERENCE_URL = "https://inference-api.nousresearch.com/v1"
+
+
+def _nous_oauth_usable(hermes_home: Path) -> bool:
+    """Return True when Hermes can resolve a live Nous OAuth inference key."""
+    try:
+        with _home(hermes_home):
+            from hermes_cli.auth import resolve_nous_runtime_credentials
+
+            resolve_nous_runtime_credentials(force_refresh=True)
+        return True
+    except Exception:
+        return False
+
+
+def _clear_stale_nous_oauth(hermes_home: Path) -> None:
+    """Drop revoked/expired Nous OAuth state so it cannot shadow NOUS_API_KEY."""
+    try:
+        with _home(hermes_home):
+            from hermes_cli.auth import _load_auth_store, _save_auth_store
+
+            store = _load_auth_store()
+            providers = store.get("providers")
+            if not isinstance(providers, dict):
+                return
+            nous = providers.get("nous")
+            if not isinstance(nous, dict):
+                return
+            err = nous.get("last_auth_error")
+            relogin = isinstance(err, dict) and err.get("relogin_required")
+            has_tokens = bool(nous.get("access_token") or nous.get("agent_key"))
+            if relogin or (not has_tokens and err):
+                providers.pop("nous", None)
+                pool = store.get("credential_pool")
+                if isinstance(pool, dict):
+                    pool["nous"] = []
+                _save_auth_store(store)
+                log.info("Cleared stale Nous OAuth in %s", hermes_home)
+    except Exception as e:
+        log.debug("Could not clear stale Nous OAuth in %s: %s", hermes_home, e)
+
+
+def sync_agent_nous_auth(hermes_home: Path) -> None:
+    """Seed an isolated agent HERMES_HOME with the operator's Nous credentials.
+
+    Swarm agents live outside ``~/.hermes``, so Hermes' profile→global auth
+    fallback never applies and Nous inference 401s once the per-agent store is
+    empty or holds a stale JWT. Best-effort: refresh/copy global OAuth into the
+    agent's ``auth.json``, mirror ``NOUS_API_KEY`` into the agent ``.env``, and
+    clear revoked OAuth so a working portal API key can be used instead.
+    """
+    try:
+        ensure_hermes_importable()
+        global_key = _read_env_value(GLOBAL_HERMES_HOME / ".env", "NOUS_API_KEY")
+        synced_oauth = False
+
+        try:
+            with _home(GLOBAL_HERMES_HOME):
+                from hermes_cli.auth import (
+                    _load_auth_store,
+                    _load_provider_state,
+                    persist_nous_credentials,
+                    resolve_nous_runtime_credentials,
+                )
+
+                global_store = _load_auth_store()
+                global_nous = _load_provider_state(global_store, "nous")
+                if global_nous:
+                    resolve_nous_runtime_credentials(force_refresh=True)
+                    global_nous = _load_provider_state(_load_auth_store(), "nous")
+                if global_nous:
+                    with _home(hermes_home):
+                        persist_nous_credentials(dict(global_nous))
+                    synced_oauth = True
+                    log.info("Synced refreshed Nous OAuth into %s", hermes_home)
+        except Exception as e:
+            log.debug("Global Nous OAuth refresh failed: %s", e)
+
+        if not synced_oauth:
+            try:
+                with _home(hermes_home):
+                    from hermes_cli.auth import (
+                        _try_import_shared_nous_state,
+                        persist_nous_credentials,
+                    )
+
+                    creds = _try_import_shared_nous_state()
+                    if creds:
+                        persist_nous_credentials(dict(creds))
+                        synced_oauth = True
+                        log.info("Imported shared Nous OAuth into %s", hermes_home)
+            except Exception as e:
+                log.debug("Shared Nous OAuth import failed: %s", e)
+
+        if global_key:
+            with _home(hermes_home):
+                from hermes_cli.config import save_env_value
+
+                save_env_value("NOUS_API_KEY", global_key)
+
+        if not synced_oauth and not _nous_oauth_usable(hermes_home):
+            _clear_stale_nous_oauth(hermes_home)
+    except Exception as e:
+        log.warning("Could not sync Nous auth into %s: %s", hermes_home, e)
+
+
+def apply_nous_api_key_fallback(eff: Dict[str, Any], hermes_home: Path) -> Dict[str, Any]:
+    """Route Nous models through the portal API key when OAuth is unavailable."""
+    display = (eff.get("display_provider") or eff.get("provider") or "").strip()
+    if display != "nous":
+        return eff
+    if _nous_oauth_usable(hermes_home):
+        return eff
+
+    api_key = (
+        (eff.get("api_key") or "").strip()
+        or _read_env_value(hermes_home / ".env", "NOUS_API_KEY")
+        or _read_env_value(GLOBAL_HERMES_HOME / ".env", "NOUS_API_KEY")
+    )
+    if not api_key:
+        return eff
+
+    base_url = (eff.get("base_url") or _NOUS_INFERENCE_URL).rstrip("/")
+    log.warning(
+        "Nous OAuth unavailable for %s; routing via custom endpoint + NOUS_API_KEY",
+        hermes_home,
+    )
+    return {
+        **eff,
+        "provider": "custom",
+        "base_url": base_url,
+        "api_key": api_key,
+    }
+
+
 def build_provider_presets() -> List[Dict[str, Any]]:
     """Provider catalogue for the setup UI, derived from Hermes' registry.
 
@@ -368,6 +503,17 @@ MODEL_PRICES_PER_MILLION: Dict[str, tuple] = {
 }
 
 
+def _normalize_model_id(model: str) -> str:
+    """Canonical model id for pricing lookups.
+
+    Gateways (OpenRouter, Nous, etc.) often prefix models as
+    ``provider/model-id``; the swarm price table keys the bare id."""
+    m = (model or "").strip().lower()
+    if "/" in m:
+        m = m.rsplit("/", 1)[-1]
+    return m
+
+
 def _hermes_estimate_cost_usd(model, input_tokens, output_tokens,
                               cache_read_tokens, cache_write_tokens,
                               provider, base_url) -> Optional[float]:
@@ -393,7 +539,8 @@ def _hermes_estimate_cost_usd(model, input_tokens, output_tokens,
 def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int,
                       cache_read_tokens: int = 0, *, provider: Optional[str] = None,
                       base_url: Optional[str] = None,
-                      cache_write_tokens: int = 0) -> Optional[float]:
+                      cache_write_tokens: int = 0,
+                      reported_cost_usd: Optional[float] = None) -> Optional[float]:
     """Price a token bundle in USD, or None for unknown models (the dashboard
     shows 'n/a' rather than a wrong number). input_tokens must EXCLUDE cached
     reads (Hermes' canonical usage already subtracts them).
@@ -403,8 +550,12 @@ def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int,
     table below. For a NATIVE provider (the `hermes setup` path) Hermes prices
     precisely, so we DEFER to it: that's how a native-provider user sees correct
     costs without the swarm re-encoding every provider's price sheet (and without
-    the table going stale as new models ship)."""
-    prices = MODEL_PRICES_PER_MILLION.get((model or "").strip().lower())
+    the table going stale as new models ship).
+
+    When swarm/Hermes pricing misses but the turn logged a provider-reported
+    ``estimated_cost_usd``, that value is used as a last resort."""
+    norm = _normalize_model_id(model)
+    prices = MODEL_PRICES_PER_MILLION.get(norm)
     if prices:
         p_in, p_out, p_cache = prices
         if p_cache is None:
@@ -414,7 +565,16 @@ def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int,
     # Not a proxy-table model → defer to Hermes. Needs a real provider to resolve
     # a billing route; "custom"/proxy and genuinely unknown models come back None.
     if provider and (provider or "").lower() != "custom":
-        return _hermes_estimate_cost_usd(
+        cost = _hermes_estimate_cost_usd(
             model, input_tokens, output_tokens, cache_read_tokens,
             cache_write_tokens, provider, base_url)
+        if cost is None and norm != (model or "").strip().lower():
+            cost = _hermes_estimate_cost_usd(
+                norm, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, provider, base_url)
+        if cost is not None:
+            return cost
+    reported = float(reported_cost_usd or 0)
+    if reported > 0:
+        return reported
     return None

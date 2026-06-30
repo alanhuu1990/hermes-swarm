@@ -667,6 +667,11 @@ class AgentDaemon:
 
                 os.environ["HERMES_HOME"] = str(self._hermes_home)
 
+                # Agent homes live outside ~/.hermes — seed Nous OAuth/API key from
+                # the operator's global Hermes setup so inference doesn't 401.
+                from swarm_server.model_config import sync_agent_nous_auth
+                sync_agent_nous_auth(self._hermes_home)
+
                 # Bring up this team's shared, persistent browser and point this
                 # agent at it via browser.cdp_url. All agents in the team share
                 # one Chrome (same cookies/logins) whose profile lives on disk,
@@ -692,9 +697,9 @@ class AgentDaemon:
                 # Per-agent model + sampling knobs (configurable from the UI;
                 # fall back to the resolved default when unset).
                 # Effective backend: per-agent override → swarm default → ~/.hermes.
-                from swarm_server.model_config import resolve_model
+                from swarm_server.model_config import apply_nous_api_key_fallback, resolve_model
 
-                eff = resolve_model(self.cfg)
+                eff = apply_nous_api_key_fallback(resolve_model(self.cfg), self._hermes_home)
                 model = eff["model"]
                 if not model:
                     raise RuntimeError(
